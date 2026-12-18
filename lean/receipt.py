@@ -12,7 +12,13 @@ logger = logging.getLogger("lean-mode.receipt")
 
 
 def _format_cost(amount: float) -> str:
-    """Format cost with 2 significant figures — keeps tiny values readable."""
+    """Format cost with 2 significant figures — keeps tiny values readable.
+
+    None means unknown (a watchdog that reported no spend), not zero: say so
+    rather than printing $0.
+    """
+    if amount is None:
+        return "unknown"
     if amount <= 0:
         return "0.00"
     if amount >= 1:
@@ -41,6 +47,8 @@ def format_receipt(
     escalation_trigger: Optional[str] = None,
     escalation_model: Optional[str] = None,
     toolsets_inherited: bool = False,
+    escalation_toolsets: Optional[list] = None,
+    escalation_toolsets_inherited: bool = False,
     timeout_clamped: bool = False,
 ) -> str:
     """Build the receipt string appended to results.
@@ -80,6 +88,11 @@ def format_receipt(
             f"+ full {full_model_name} ${_format_cost(total_cost)} = total ${_format_cost(grand_total)}"
         )
         lines.append(f"saved: −${_format_cost(cheap_cost)} vs running on {full_model_name} directly")
+        if escalation_toolsets is not None:
+            if escalation_toolsets_inherited:
+                lines.append("escalation toolsets: inherited from parent (full) · skills: ON")
+            else:
+                lines.append(f"escalation toolsets: {escalation_toolsets}")
     else:
         tokens_in = run.tokens_input
         tokens_out = run.tokens_output

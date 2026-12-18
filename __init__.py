@@ -318,6 +318,38 @@ def quick_task_hint(task: str, preset: Optional[str] = None) -> str:
 
 # ── Core execution ──────────────────────────────────────────────────
 
+def _cheap_spent(outcome: Dict[str, Any]) -> Optional[float]:
+    """Cheap run's actual spend, or None when it reported none.
+
+    A missing/None `spent` is unknown, not zero: treating it as 0.0 would hand
+    escalation the full budget cap and let total spend double the cap.
+    """
+    spent = outcome.get("spent")
+    if spent is None:
+        return None
+    try:
+        return float(spent)
+    except (TypeError, ValueError):
+        return None
+
+
+def _remaining_budget(effective_budget: Optional[float], spent: Optional[float]) -> Optional[float]:
+    """Budget left for an escalation after the cheap attempt spent `spent`.
+
+    None means uncapped. 0.0 means the cap is exhausted, which stops escalation
+    instead of letting the parent model spend a second full budget (F1).
+
+    `spent` must be a number: an unknown spend must never be coerced to 0.0
+    here, because that would silently restore the full cap. Callers guard
+    unknown spend via _cheap_spent before calling.
+    """
+    if effective_budget is None:
+        return None
+    if spent is None:
+        raise ValueError("remaining_budget spent must be a number; unknown spend is not 0.0")
+    return max(0.0, float(effective_budget) - float(spent))
+
+
 def _run_lean(
     ctx, cfg, audit, task: str,
     brief: str = "",
@@ -349,7 +381,7 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
     # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     from .lean.launch import (
         build_child_context, build_launch_request,
-        _exclude_excluded,
+        EmptyAllowlistError, INHERIT, _exclude_excluded,
     )
     from .lean.presets import resolve_preset
     from .lean.watchdog import RunState, Watchdog
@@ -417,21 +449,34 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
         pass
 
     # ── Build launch request ─────────────────────────────────────────
-    launch_req = build_launch_request(
-        cfg, task, child_context, parent_session_id,
-        model=effective_model,
-        toolsets=effective_tools,
-    )
+    # A cheap run must never inherit the parent's toolsets: build_launch_request
+    # raises EmptyAllowlistError when the narrowed list is empty (fail closed),
+    # and full runs pass INHERIT explicitly.
+    try:
+        launch_req = build_launch_request(
+            cfg, task, child_context, parent_session_id,
+            model=effective_model,
+            toolsets=INHERIT if full else effective_tools,
+        )
+    except EmptyAllowlistError as exc:
+        return f"[Lean Error] quick_run refused: {exc}"
 
     # ── Create run state ──────────────────────────────────────────────
     now = time.monotonic()
     correlation_id = launch_req.get("correlation_id", f"lean-{int(now)}")
     run = RunState(correlation_id=correlation_id, started_at=now,
                    budget_usd=effective_budget if effective_budget and effective_budget > 0 else None)
+    # Record the actual child sandbox for the audit trail. None means the
+    # request inherited (platform rejection or a full run); the
+    # toolsets_inherited flag carries that meaning, not the empty list.
+    run._toolsets = (list(launch_req["allowed_toolsets"])
+                     if launch_req.get("allowed_toolsets") else None)
+    # Derive the flag from the request itself: a narrowed cheap list is never
+    # None, and a request that inherits says so. The retry below keeps it True.
+    toolsets_inherited = launch_req.get("allowed_toolsets") is None
     _ACTIVE_RUNS[correlation_id] = run
 
     # ── Launch subagent ───────────────────────────────────────────────
-    toolsets_inherited = False
     try:
         handle = ctx.subagent_lifecycle.launch(launch_req)
     except Exception as exc:
@@ -443,6 +488,7 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
                 correlation_id, launch_req.get("allowed_toolsets"),
             )
             launch_req["allowed_toolsets"] = None
+            run._toolsets = None
             toolsets_inherited = True
             try:
                 handle = ctx.subagent_lifecycle.launch(launch_req)
@@ -455,7 +501,8 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
             _ACTIVE_RUNS.pop(correlation_id, None)
             if effective_escalate and "launch_failed" in cfg.escalate_on:
                 result = _try_escalate(ctx, cfg, run, audit, task, brief_text,
-                                       parent_session_id, effective_timeout, effective_budget,
+                                       parent_session_id, effective_timeout,
+                                       _remaining_budget(effective_budget, 0.0),
                                        None, {"status": "launch_failed", "spent": 0.0, "error": error_msg})
                 if result:
                     return result
@@ -509,22 +556,46 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
         if status in ("cancelled_by_budget", "cancelled_by_watchdog"):
             pass  # Never escalate on cap/timeout
         elif status in cfg.escalate_on:
-            esc_result = run_escalation(
-                cfg, ctx, outcome, run, parent_session_id, task, brief_text,
-                started_at + effective_timeout, effective_budget,
-                parent_model=cfg.parent_model,
-                parent_provider=cfg.provider,
-                pending_map=_PENDING,
-                child_map=_CHILD_MAP,
-                active_runs=_ACTIVE_RUNS,
-            )
-            if esc_result:
-                outcome = esc_result
-                # Duration/ended_at cover the WHOLE run (cheap + escalation)
-                outcome["duration"] = time.monotonic() - started_at
-                outcome["ended_at"] = time.time()
-                status = outcome.get("status", "failed")
-                is_escalated = True
+            # Budget safety (F1): escalation runs on the parent model and must
+            # not receive the cheap run's full allocation again — otherwise
+            # total spend can reach 2x the cap. Pass budget - spent.
+            cheap_spent = _cheap_spent(outcome)
+            if cheap_spent is None:
+                # Unknown spend is not zero: escalating would hand the parent
+                # model the full cap and could double the budget. Skip and log.
+                logger.warning(
+                    "lean: cheap run %s reported no spend; skipping escalation "
+                    "(remaining budget unknown)", correlation_id,
+                )
+            else:
+                esc_result = run_escalation(
+                    cfg, ctx, outcome, run, parent_session_id, task, brief_text,
+                    started_at + effective_timeout,
+                    _remaining_budget(effective_budget, cheap_spent),
+                    parent_model=cfg.parent_model,
+                    parent_provider=cfg.provider,
+                    pending_map=_PENDING,
+                    child_map=_CHILD_MAP,
+                    active_runs=_ACTIVE_RUNS,
+                )
+                if esc_result:
+                    outcome = esc_result
+                    # Duration/ended_at cover the WHOLE run (cheap + escalation)
+                    outcome["duration"] = time.monotonic() - started_at
+                    outcome["ended_at"] = time.time()
+                    status = outcome.get("status", "failed")
+                    is_escalated = True
+
+    # The escalation child inherits the parent's toolsets by design (allowed
+    # toolsets=None). Record that sandbox separately so the audit shows the
+    # cheap run's narrow list AND the escalation's actual sandbox, instead of
+    # only the cheap one.
+    esc_run_state = outcome.get("escalation_run_state")
+    esc_toolsets: Optional[List[str]] = None
+    esc_toolsets_inherited = False
+    if esc_run_state is not None:
+        esc_toolsets = list(esc_run_state.__dict__.get("_toolsets") or [])
+        esc_toolsets_inherited = esc_run_state.__dict__.get("_toolsets") is None
 
     # ── Build receipt ─────────────────────────────────────────────────
     escalation_model = outcome.get("escalation_model", "")
@@ -537,6 +608,8 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
         escalation_trigger=outcome.get("escalation_trigger"),
         escalation_model=escalation_model,
         toolsets_inherited=toolsets_inherited,
+        escalation_toolsets=esc_toolsets,
+        escalation_toolsets_inherited=esc_toolsets_inherited,
         timeout_clamped=timeout_clamped,
     )
 
@@ -572,6 +645,7 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
             preset=preset,
             result_hash=outcome.get("result_hash"),
             toolsets_inherited=toolsets_inherited,
+            escalation_run_state=esc_run_state,
         )
         audit.append(entry)
     except Exception as exc:
@@ -596,11 +670,16 @@ def _try_escalate(ctx, cfg, run, audit, task, brief, parent_session_id,
         parent_model=parent_model,
     )
     if esc_result:
+        esc_state = esc_result.get("escalation_run_state")
+        esc_toolsets = list(esc_state.__dict__.get("_toolsets") or []) if esc_state is not None else None
+        esc_inherited = esc_state is not None and esc_state.__dict__.get("_toolsets") is None
         receipt = format_receipt(
             cfg, run, esc_result,
             is_escalated=True,
             escalation_cheap_cost=0.0,
             escalation_trigger="launch_failed",
+            escalation_toolsets=esc_toolsets,
+            escalation_toolsets_inherited=esc_inherited,
         )
         result_text = esc_result.get("result_text", "")
         if result_text:

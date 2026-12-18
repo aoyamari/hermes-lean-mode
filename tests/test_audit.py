@@ -75,6 +75,42 @@ def test_audit_no_secrets():
         assert "result_hash" in entry
 
 
+def test_audit_records_toolsets():
+    """The audit must record the child sandbox, not an empty list (F2)."""
+    run = RunState("test-toolsets", 1000.0)
+    run._toolsets = ["web", "search", "file"]
+
+    outcome = {"status": "succeeded", "spent": 0.0, "duration": 1.0, "ended_at": 1001.0}
+    entry = build_audit_entry(
+        correlation_id="test-toolsets",
+        status="succeeded",
+        outcome=outcome,
+        run_state=run,
+    )
+
+    assert entry["toolsets"] == ["web", "search", "file"], (
+        f"audit lost the child toolsets: {entry['toolsets']!r}"
+    )
+
+
+def test_audit_toolsets_empty_when_inherited():
+    """Inherited runs record [] plus toolsets_inherited, not a fake list."""
+    run = RunState("test-inherit", 1000.0)
+    run._toolsets = None
+
+    outcome = {"status": "succeeded", "spent": 0.0, "duration": 1.0, "ended_at": 1001.0}
+    entry = build_audit_entry(
+        correlation_id="test-inherit",
+        status="succeeded",
+        outcome=outcome,
+        run_state=run,
+        toolsets_inherited=True,
+    )
+
+    assert entry["toolsets"] == []
+    assert entry["toolsets_inherited"] is True
+
+
 def test_audit_includes_api_calls_detail():
     """Audit entry includes per-call breakdown when present on RunState."""
     with tempfile.TemporaryDirectory():

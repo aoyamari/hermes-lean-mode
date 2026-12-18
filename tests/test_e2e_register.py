@@ -358,6 +358,55 @@ class _MockSubagentLifecycle:
         pass
 
 
+def test_e2e_quick_run_audit_records_child_toolsets():
+    """The audit entry must carry the child toolset sandbox, not [] (F2).
+
+    Regression: nothing ever set RunState._toolsets, so build_audit_entry
+    always wrote an empty list even when the child ran narrowed.
+    """
+    from lean.audit import AuditLog
+
+    with tempfile.TemporaryDirectory() as tmp:
+        old_home = os.environ.get("HERMES_HOME")
+        try:
+            os.environ["HERMES_HOME"] = tmp
+
+            data_dir = Path(tmp) / "plugin-data" / "lean-mode"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            import sys as _sys
+
+            _toolsets_mock = type(_sys)("toolsets")
+            _toolsets_mock.validate_toolset = lambda name: True
+            _toolsets_mock.get_toolset_names = lambda: ["terminal", "web", "search", "file"]
+            _sys.modules.setdefault("toolsets", _toolsets_mock)
+
+            plugin_init = _load_plugin()
+            ctx = FakeContext(Path(tmp))
+            plugin_init.register(ctx)
+
+            handler = ctx._tools["quick_run"]["handler"]
+            result = handler({"task": "echo hello", "context": "brief"}, session_id="test-session")
+            assert "Lean receipt" in result
+
+            entries = AuditLog(data_dir).read_all()
+            assert entries, "expected an audit entry for the quick_run"
+            assert entries[-1]["toolsets"] == ["web", "search", "file"], (
+                f"audit lost the child toolsets: {entries[-1]['toolsets']!r}"
+            )
+
+        finally:
+            _sys.modules.pop("toolsets", None)
+            _sys.path = [p for p in _sys.path if "_lean_mode_pkg" not in str(p)]
+            for mod_name in list(sys.modules):
+                if mod_name.startswith("lean_mode") or mod_name == "lean":
+                    sys.modules.pop(mod_name, None)
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
+
+
 def test_e2e_quick_run_tool_handler():
     """Call quick_run tool handler through the registered dispatch path.
 
