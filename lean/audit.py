@@ -115,6 +115,7 @@ def build_audit_entry(
     preset: Optional[str] = None,
     result_hash: Optional[str] = None,
     toolsets_inherited: bool = False,
+    escalation_run_state: Optional["RunState"] = None,
 ) -> Dict[str, Any]:
     """Build a JSON-serializable audit entry.
 
@@ -127,7 +128,8 @@ def build_audit_entry(
     ``vs_non_lean_usd`` = repricing the tokens at the parent's rates.
     """
     now = outcome.get("ended_at", 0) or 0
-    is_esc = outcome.get("is_escalation", False) or (cheap_outcome is not None)
+    is_esc = (outcome.get("is_escalation", False) or (cheap_outcome is not None)
+              or escalation_run_state is not None)
 
     # Merge escalation tokens into top-level aggregates
     esc_input = outcome.get("escalation_tokens_input", 0) or 0
@@ -207,6 +209,17 @@ def build_audit_entry(
             val = outcome.get(key)
             if val is not None:
                 esc[key.replace("escalation_", "")] = val
+        # The escalation child inherits the parent's toolsets by design
+        # (allowed_toolsets=None). Record its real sandbox separately so the
+        # entry never implies the cheap run's narrow list was the escalation's.
+        if escalation_run_state is not None:
+            esc_state_tools = escalation_run_state.__dict__.get("_toolsets")
+            esc_toolsets = list(esc_state_tools or [])
+            entry["escalation_toolsets"] = esc_toolsets
+            entry["escalation_toolsets_inherited"] = esc_state_tools is None
+            esc["toolsets"] = esc_toolsets
+            if esc_state_tools is None:
+                esc["toolsets_inherited"] = True
         entry["escalated"] = esc
 
     return entry

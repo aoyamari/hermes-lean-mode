@@ -29,6 +29,18 @@ _EXCLUDED_TOOLSETS = {
 # Sentinel: pass to build_launch_request(toolsets=INHERIT) to inherit parent's toolsets
 INHERIT = object()
 
+# Safe fallback quoted in EmptyAllowlistError: the stock config's sandbox.
+SAFE_CHEAP_TOOLSETS = ("web", "search", "file")
+
+
+class EmptyAllowlistError(ValueError):
+    """A cheap request filtered to zero allowed toolsets.
+
+    `allowed_toolsets=None` means "inherit the parent's full toolset", so an
+    empty filter must never be mapped to it — that would silently widen the
+    sandbox instead of narrowing it.
+    """
+
 
 def build_child_context(cfg: LeanConfig, brief: str = "") -> str:
     """Build the context string for the child subagent.
@@ -70,21 +82,35 @@ def build_launch_request(
     effective_model = model or cfg.model or None  # None = use delegation default
     effective_provider = provider or cfg.provider or None
 
-    resolved_tools = None
+    # Resolve the requested list. INHERIT is the escalation sentinel (inherit the
+    # parent's full toolsets); None falls back to the config's narrowed list.
     if toolsets is INHERIT:
         resolved_tools = None  # inherit parent — allowed_toolsets stays None
     elif toolsets is not None:
-        resolved_tools = toolsets
+        resolved_tools = list(toolsets)
     else:
-        resolved_tools = cfg.toolsets
+        resolved_tools = list(cfg.toolsets)
 
     # Exclude always-blocked tools/toolsets
     if resolved_tools is not None:
+        requested = resolved_tools
         resolved_tools = _exclude_excluded(resolved_tools)
         # Invariant: the filtered list must not contain an exclusion. Catches
         # future edits that re-add a blocked identifier without filtering.
         leaked = set(resolved_tools) & _EXCLUDED_TOOLSETS
         assert not leaked, f"internal: excluded toolsets survived filtering: {sorted(leaked)}"
+        if not resolved_tools:
+            # Fail closed. allowed_toolsets=None would hand the child the
+            # parent's full toolset, undoing the sandbox — even though the
+            # filter just logged the very entries that were dropped.
+            dropped = [t for t in requested if t in _EXCLUDED_TOOLSETS]
+            raise EmptyAllowlistError(
+                "lean: a cheap run would have zero allowed toolsets "
+                f"(requested={requested}; dropped={dropped or 'none'}). "
+                "Refusing to inherit the parent's full toolsets: set lean.toolsets "
+                f"to a non-empty subset (e.g. {list(SAFE_CHEAP_TOOLSETS)}) "
+                "or pass lean.full to opt out of the sandbox."
+            )
 
     correlation_id = f"lean-{uuid.uuid4().hex[:12]}"
 

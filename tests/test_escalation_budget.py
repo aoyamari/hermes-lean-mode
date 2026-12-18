@@ -122,8 +122,13 @@ def test_escalation_receives_remaining_budget_not_full_cap():
     assert "Lean receipt" in result
 
 
-def test_escalation_stops_when_cheap_run_exhausts_budget():
-    """At 0 remaining, escalation must not be attempted at all."""
+def test_escalation_caller_passes_zero_remaining_when_cheap_run_exhausts_budget():
+    """The caller must pass budget - cheap spent (0.0 when exhausted).
+
+    This asserts the handoff, not the guard: run_escalation is faked here.
+    The real zero-budget guard (returns None before any launch) is covered by
+    test_hardening_followup.py::test_real_run_escalation_refuses_zero_budget.
+    """
     plugin = _load_plugin()
     import lean_mode.lean.audit as audit_mod
     import lean_mode.lean.config as cfg_mod
