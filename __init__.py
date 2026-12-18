@@ -318,6 +318,17 @@ def quick_task_hint(task: str, preset: Optional[str] = None) -> str:
 
 # ── Core execution ──────────────────────────────────────────────────
 
+def _remaining_budget(effective_budget: Optional[float], spent: float) -> Optional[float]:
+    """Budget left for an escalation after the cheap attempt spent `spent`.
+
+    None means uncapped. 0.0 means the cap is exhausted, which stops escalation
+    instead of letting the parent model spend a second full budget (F1).
+    """
+    if effective_budget is None:
+        return None
+    return max(0.0, float(effective_budget) - float(spent or 0.0))
+
+
 def _run_lean(
     ctx, cfg, audit, task: str,
     brief: str = "",
@@ -428,6 +439,11 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
     correlation_id = launch_req.get("correlation_id", f"lean-{int(now)}")
     run = RunState(correlation_id=correlation_id, started_at=now,
                    budget_usd=effective_budget if effective_budget and effective_budget > 0 else None)
+    # Record the actual child sandbox for the audit trail. When the launch
+    # inherits the parent (allowed_toolsets is None), leave None and let
+    # toolsets_inherited=True carry the meaning — audit.py renders that as [].
+    run._toolsets = (list(launch_req["allowed_toolsets"])
+                     if launch_req.get("allowed_toolsets") else None)
     _ACTIVE_RUNS[correlation_id] = run
 
     # ── Launch subagent ───────────────────────────────────────────────
@@ -443,6 +459,7 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
                 correlation_id, launch_req.get("allowed_toolsets"),
             )
             launch_req["allowed_toolsets"] = None
+            run._toolsets = None
             toolsets_inherited = True
             try:
                 handle = ctx.subagent_lifecycle.launch(launch_req)
@@ -455,7 +472,8 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
             _ACTIVE_RUNS.pop(correlation_id, None)
             if effective_escalate and "launch_failed" in cfg.escalate_on:
                 result = _try_escalate(ctx, cfg, run, audit, task, brief_text,
-                                       parent_session_id, effective_timeout, effective_budget,
+                                       parent_session_id, effective_timeout,
+                                       _remaining_budget(effective_budget, 0.0),
                                        None, {"status": "launch_failed", "spent": 0.0, "error": error_msg})
                 if result:
                     return result
@@ -509,9 +527,13 @@ def _run_direct_launch(ctx, cfg, audit, task, brief, preset,
         if status in ("cancelled_by_budget", "cancelled_by_watchdog"):
             pass  # Never escalate on cap/timeout
         elif status in cfg.escalate_on:
+            # Budget safety (F1): escalation runs on the parent model and must
+            # not receive the cheap run's full allocation again — otherwise
+            # total spend can reach 2x the cap. Pass budget - spent.
             esc_result = run_escalation(
                 cfg, ctx, outcome, run, parent_session_id, task, brief_text,
-                started_at + effective_timeout, effective_budget,
+                started_at + effective_timeout,
+                _remaining_budget(effective_budget, outcome.get("spent", 0.0)),
                 parent_model=cfg.parent_model,
                 parent_provider=cfg.provider,
                 pending_map=_PENDING,

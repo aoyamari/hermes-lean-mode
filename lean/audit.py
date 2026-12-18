@@ -161,7 +161,7 @@ def build_audit_entry(
         "status": display_status,
         "model": run_state.response_model or run_state.model or "",
         "provider": run_state.provider or "",
-        "toolsets": list(run_state.__dict__.get("_toolsets", [])),
+        "toolsets": list(run_state.__dict__.get("_toolsets") or []),
         "duration_ms": int(outcome.get("duration", 0) * 1000),
         "tokens": merged_tokens,
         "cost_usd_estimate": total_cost,

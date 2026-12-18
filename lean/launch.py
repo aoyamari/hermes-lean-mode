@@ -10,8 +10,21 @@ from .config import LeanConfig, LEAN_CONTEXT
 
 logger = logging.getLogger("lean-mode.launch")
 
-# Tools always excluded from cheap runs (no grandchildren, no memory, no skills)
-_ALWAYS_EXCLUDED = {"delegate_task", "memory", "clarify", "send_message", "cronjob", "skills"}
+# Tools/toolsets always excluded from cheap runs (no grandchildren, no memory,
+# no skills). Mixes tool names and toolset names: the host accepts both
+# identifiers in allowed_toolsets, and excluding either blocks the capability.
+# "delegation" is the toolset that lets a child spawn further subagents — it
+# must be here or a config that lists it would hand the child the delegation
+# toolset (the catalog's "no delegation" claim would be unenforced).
+_EXCLUDED_TOOLSETS = {
+    "delegate_task",
+    "memory",
+    "clarify",
+    "send_message",
+    "cronjob",
+    "skills",
+    "delegation",
+}
 
 # Sentinel: pass to build_launch_request(toolsets=INHERIT) to inherit parent's toolsets
 INHERIT = object()
@@ -33,7 +46,7 @@ def build_child_context(cfg: LeanConfig, brief: str = "") -> str:
 
 def validate_toolsets_against_parent(cfg_toolsets: List[str], parent_toolsets: List[str]) -> Optional[str]:
     """Validate configured toolsets against parent's toolsets. Returns error or None."""
-    unknown = [t for t in cfg_toolsets if t not in parent_toolsets and t not in _ALWAYS_EXCLUDED]
+    unknown = [t for t in cfg_toolsets if t not in parent_toolsets and t not in _EXCLUDED_TOOLSETS]
     if unknown:
         return f"Unknown toolsets in lean config: {', '.join(unknown)}. Valid: {', '.join(sorted(parent_toolsets))}"
     return None
@@ -65,9 +78,13 @@ def build_launch_request(
     else:
         resolved_tools = cfg.toolsets
 
-    # Exclude always-blocked tools
+    # Exclude always-blocked tools/toolsets
     if resolved_tools is not None:
-        resolved_tools = [t for t in resolved_tools if t not in _ALWAYS_EXCLUDED]
+        resolved_tools = _exclude_excluded(resolved_tools)
+        # Invariant: the filtered list must not contain an exclusion. Catches
+        # future edits that re-add a blocked identifier without filtering.
+        leaked = set(resolved_tools) & _EXCLUDED_TOOLSETS
+        assert not leaked, f"internal: excluded toolsets survived filtering: {sorted(leaked)}"
 
     correlation_id = f"lean-{uuid.uuid4().hex[:12]}"
 
@@ -88,5 +105,15 @@ def build_launch_request(
 
 
 def _exclude_excluded(tools: List[str]) -> List[str]:
-    """Filter out always-excluded tools from a list."""
-    return [t for t in tools if t not in _ALWAYS_EXCLUDED]
+    """Filter out always-blocked tools/toolsets from a list.
+
+    Logs what was dropped so an operator who explicitly configured a blocked
+    toolset sees why the child sandbox is narrower than requested.
+    """
+    kept = [t for t in tools if t not in _EXCLUDED_TOOLSETS]
+    dropped = [t for t in tools if t in _EXCLUDED_TOOLSETS]
+    if dropped:
+        logger.warning(
+            "lean: dropping excluded tools/toolsets from child list: %s", dropped
+        )
+    return kept

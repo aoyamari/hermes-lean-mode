@@ -39,6 +39,9 @@ class RunState:
         # From subagent_stop hook — tool_call_history + derived counts
         self.tool_call_history: List[Dict[str, Any]] = []
         self.turns_count: Optional[int] = None
+        # Child toolset sandbox for the audit trail. None = the child inherited
+        # the parent's toolsets (recorded via toolsets_inherited instead).
+        self._toolsets: Optional[List[str]] = None
 
     def add_api_call(self, usage: Dict[str, Any], model: str = "", response_model: str = ""):
         """Add tokens from a post_api_request hook."""
